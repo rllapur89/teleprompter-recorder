@@ -406,7 +406,8 @@
           ...(cameraId ? { deviceId: { exact: cameraId } } : { facingMode: 'user' }),
         },
         audio: {
-          echoCancellation: true, noiseSuppression: true,
+          // Browsers enable these by default; off keeps the natural room sound.
+          echoCancellation: false, noiseSuppression: false, autoGainControl: false,
           ...(micId && { deviceId: { exact: micId } }),
         },
       });
