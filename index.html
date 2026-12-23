@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Teleprompter Recorder</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b0c0e;
+    --panel: #16181c;
+    --line: #2c3037;
+    --text: #f4f5f6;
+    --muted: #a3a9b3;
+    --record: #e5342b;
+    --focus: #ffd24a;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0;
+    height: 100dvh;
+    display: grid;
+    grid-template-rows: minmax(0, 1fr) auto;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.45 "Segoe UI", system-ui, sans-serif;
+  }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+  /* The prompter sits at the top so the reader's eyes stay near the webcam. */
+  #prompter {
+    position: relative;
+    overflow: hidden;
+    background: #000;
+    border-bottom: 1px solid var(--line);
+  }
+  #script-view {
+    position: absolute;
+    top: 30%;
+    left: 50%;
+    width: min(20em, calc(100% - 80px));
+    margin: 0;
+    transform: translate(-50%, 0);
+    font-size: 48px;
+    font-weight: 600;
+    line-height: 1.4;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    will-change: transform;
+  }
+  #script-view.empty { color: var(--muted); font-weight: 400; }
+  #marker {
+    position: absolute;
+    top: 30%;
+    left: 14px;
+    border: 11px solid transparent;
+    border-left: 16px solid var(--focus);
+  }
+  #rec-status {
+    position: absolute;
+    top: 14px;
+    right: 16px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 12px;
+    border-radius: 6px;
+    background: var(--record);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  #dock {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 300px 320px;
+    gap: 20px;
+    padding: 16px 20px;
+    background: var(--panel);
+  }
+  .recording #dock { grid-template-columns: minmax(0, 1fr) 320px; }
+  .recording #editor { display: none; }
+  .recording #camera-pane { justify-self: end; width: 300px; }
+
+  label { display: block; color: var(--muted); font-size: 14px; }
+  #editor { display: flex; flex-direction: column; gap: 6px; }
+  textarea {
+    flex: 1;
+    min-height: 150px;
+    resize: none;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+  }
+  #camera-pane video {
+    display: block;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    object-fit: cover;
+    border-radius: 6px;
+    background: #000;
+  }
+  #camera { transform: scaleX(-1); }
+  .devices { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+  select {
+    width: 100%;
+    padding: 6px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+    font-size: 14px;
+  }
+
+  #controls { display: flex; flex-direction: column; gap: 10px; }
+  .slider-head { display: flex; justify-content: space-between; }
+  .slider-head output { color: var(--text); font-variant-numeric: tabular-nums; }
+  input[type=range] { width: 100%; margin: 4px 0 0; accent-color: var(--focus); }
+  button, .button {
+    display: block;
+    width: 100%;
+    padding: 10px 14px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-weight: 600;
+    text-align: center;
+    text-decoration: none;
+    cursor: pointer;
+  }
+  button:hover:not(:disabled), .button:hover { border-color: var(--muted); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  #record { background: var(--record); border-color: var(--record); font-size: 17px; }
+  #download { background: var(--text); color: var(--bg); }
+  #message { margin: 0; color: var(--focus); font-size: 14px; }
+  #message:empty { display: none; }
+
+  dialog {
+    width: min(860px, calc(100vw - 32px));
+    padding: 20px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--panel);
+    color: var(--text);
+  }
+  dialog::backdrop { background: rgb(0 0 0 / .75); }
+  dialog h1 { margin: 0 0 12px; font-size: 20px; }
+  dialog video { display: block; width: 100%; max-height: 65vh; background: #000; border-radius: 6px; }
+  .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 14px; }
+
+  @media (max-width: 900px) {
+    body { height: auto; min-height: 100dvh; grid-template-rows: 45dvh auto; }
+    #dock, .recording #dock { grid-template-columns: minmax(0, 1fr); }
+    .recording #camera-pane { justify-self: center; width: 200px; }
+  }
+</style>
+</head>
+<body>
+  <section id="prompter" aria-label="Teleprompter">
+    <p id="script-view"></p>
+    <div id="marker" aria-hidden="true"></div>
+    <div id="rec-status" hidden>REC <span id="timer">00:00</span></div>
+  </section>
+
+  <main id="dock">
+    <div id="editor">
+      <label for="script">Script</label>
+      <textarea id="script" placeholder="Paste your script here"></textarea>
+    </div>
+
+    <div id="camera-pane">
+      <video id="camera" autoplay muted playsinline aria-label="Camera preview"></video>
+      <div class="devices">
+        <select id="camera-select" aria-label="Camera"></select>
+        <select id="mic-select" aria-label="Microphone"></select>
+      </div>
+    </div>
+
+    <div id="controls">
+      <button id="record" type="button" disabled>Record</button>
+      <button id="pause" type="button" hidden>Pause text (Space)</button>
+      <div>
+        <div class="slider-head"><label for="speed">Speed</label><output id="speed-value" for="speed"></output></div>
+        <input id="speed" type="range" min="40" max="220" step="5" value="110">
+      </div>
+      <div>
+        <div class="slider-head"><label for="size">Text size</label><output id="size-value" for="size"></output></div>
+        <input id="size" type="range" min="24" max="96" step="2" value="48">
+      </div>
+      <p id="message" role="status"></p>
+      <button id="retry" type="button" hidden>Try camera again</button>
+    </div>
+  </main>
+
+  <dialog id="review" aria-labelledby="review-title">
+    <h1 id="review-title">Your recording</h1>
+    <video id="playback" controls playsinline></video>
+    <div class="actions">
+      <button id="discard" type="button">Discard and record again</button>
+      <a id="download" class="button">Download MP4</a>
+    </div>
+  </dialog>
+
+<script>
+(() => {
+  'use strict';
+
+  const WIDTH = 1280;
+  const HEIGHT = 720;
+  const FPS = 30;
+  const EMPTY_SCRIPT = 'Paste your script first.';
+  const MP4_TYPES = [
+    'video/mp4;codecs=avc1.42E01F,mp4a.40.2',
+    'video/mp4;codecs=avc1.4D401F,mp4a.40.2',
+    'video/mp4;codecs=avc1.64001F,mp4a.40.2',
+    'video/mp4;codecs=avc1.42E01F,opus',
+    'video/mp4',
+  ];
+  const mimeType = window.MediaRecorder && MP4_TYPES.find(t => MediaRecorder.isTypeSupported(t));
+
+  const $ = id => document.getElementById(id);
+  const camera = $('camera');
+  const script = $('script');
+  const view = $('script-view');
+
+  // Every camera frame is redrawn here, so the file is always 1280x720.
+  const canvas = document.createElement('canvas');
+  canvas.width = WIDTH;
+  canvas.height = HEIGHT;
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  let stream = null;
+  let recorder = null;
+  let recording = false;
+  let paused = false;
+  let progress = 0; // 0 = first line at the marker, 1 = end of script
+  let startedAt = 0;
+  let lastFrame = 0;
+  let videoUrl = '';
+  let unsaved = false;
+  let wakeLock = null;
+
+  const store = {
+    get(key) { try { return localStorage.getItem(key); } catch { return null; } },
+    set(key, value) { try { localStorage.setItem(key, value); } catch { /* storage unavailable */ } },
+  };
+
+  const clamp = (n, min, max) => Math.min(max, Math.max(min, n));
+  const formatTime = seconds => {
+    const s = Math.floor(seconds);
+    return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+  };
+  const scriptSeconds = () => {
+    const words = script.value.trim().split(/\s+/).filter(Boolean).length;
+    return words / Number($('speed').value) * 60;
+  };
+  const showMessage = text => { $('message').textContent = text; };
+
+  function renderSettings() {
+    const seconds = scriptSeconds();
+    $('speed-value').textContent = `${$('speed').value} words/min` + (seconds ? `, ${formatTime(seconds)} total` : '');
+    $('size-value').textContent = `${$('size').value} px`;
+    view.style.fontSize = `${$('size').value}px`;
+    // Center the marker on the first line (line-height is 1.4).
+    $('marker').style.marginTop = `${$('size').value * 0.7 - 11}px`;
+  }
+
+  function renderScript() {
+    const text = script.value.trim();
+    view.textContent = text || 'Your script will appear here';
+    view.classList.toggle('empty', !text);
+    progress = 0;
+    renderSettings();
+  }
+
+  function drawCameraFrame() {
+    const w = camera.videoWidth;
+    const h = camera.videoHeight;
+    if (!w || !h || camera.readyState < 2) return;
+    const scale = Math.max(WIDTH / w, HEIGHT / h);
+    ctx.drawImage(camera, (WIDTH - w * scale) / 2, (HEIGHT - h * scale) / 2, w * scale, h * scale);
+  }
+
+  function tick(now) {
+    const elapsed = (now - lastFrame) / 1000;
+    lastFrame = now;
+    if (recording) {
+      drawCameraFrame();
+      const total = scriptSeconds();
+      if (!paused && total) progress = clamp(progress + elapsed / total, 0, 1);
+      $('timer').textContent = formatTime((performance.now() - startedAt) / 1000);
+    }
+    view.style.transform = `translate(-50%, ${-progress * view.offsetHeight}px)`;
+    requestAnimationFrame(tick);
+  }
+
+  function cameraErrorText(error) {
+    switch (error.name) {
+      case 'NotAllowedError': return 'Camera or microphone access is blocked. Allow both in the browser, then try again.';
+      case 'NotFoundError': return 'No camera or microphone was found. Connect both, then try again.';
+      case 'NotReadableError': return 'The camera or microphone is in use by another app. Close it, then try again.';
+      default: return `The camera could not start: ${error.message}`;
+    }
+  }
+
+  async function fillDevices() {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    for (const [select, kind, track] of [
+      [$('camera-select'), 'videoinput', stream.getVideoTracks()[0]],
+      [$('mic-select'), 'audioinput', stream.getAudioTracks()[0]],
+    ]) {
+      const options = devices.filter(d => d.kind === kind)
+        .map((d, i) => new Option(d.label || `Device ${i + 1}`, d.deviceId));
+      select.replaceChildren(...options);
+      select.value = track.getSettings().deviceId;
+    }
+  }
+
+  async function startCamera() {
+    $('record').disabled = true;
+    $('retry').hidden = true;
+    $('camera-select').disabled = $('mic-select').disabled = true;
+    showMessage('');
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    stream = null;
+
+    const cameraId = $('camera-select').value;
+    const micId = $('mic-select').value;
+    try {
+      if (!navigator.mediaDevices) throw new Error('open this page in Chrome or Edge.');
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          width: { ideal: WIDTH }, height: { ideal: HEIGHT }, frameRate: { ideal: FPS },
+          ...(cameraId && { deviceId: { exact: cameraId } }),
+        },
+        audio: {
+          echoCancellation: true, noiseSuppression: true,
+          ...(micId && { deviceId: { exact: micId } }),
+        },
+      });
+      stream.getTracks().forEach(track => {
+        track.addEventListener('ended', () => {
+          stopRecording();
+          $('record').disabled = true;
+          $('retry').hidden = false;
+          showMessage('The camera or microphone was disconnected.');
+        });
+      });
+      camera.srcObject = stream;
+      await camera.play();
+      await fillDevices();
+      $('record').disabled = false;
+    } catch (error) {
+      showMessage(cameraErrorText(error));
+      // Forget the selection so a retry can fall back to the default devices.
+      $('camera-select').replaceChildren();
+      $('mic-select').replaceChildren();
+      $('retry').hidden = false;
+    } finally {
+      $('camera-select').disabled = $('mic-select').disabled = false;
+    }
+  }
+
+  function setRecordingUi(on) {
+    document.body.classList.toggle('recording', on);
+    $('rec-status').hidden = !on;
+    $('pause').hidden = !on;
+    $('pause').textContent = 'Pause text (Space)';
+    $('record').textContent = on ? 'Stop recording' : 'Record';
+    $('camera-select').disabled = $('mic-select').disabled = on;
+  }
+
+  function startRecording() {
+    if (!script.value.trim()) {
+      showMessage(EMPTY_SCRIPT);
+      script.focus();
+      return;
+    }
+    showMessage('');
+    drawCameraFrame();
+
+    const chunks = [];
+    const canvasStream = canvas.captureStream(FPS);
+    const output = new MediaStream([...canvasStream.getVideoTracks(), ...stream.getAudioTracks()]);
+    try {
+      recorder = new MediaRecorder(output, {
+        mimeType, videoBitsPerSecond: 5_000_000, audioBitsPerSecond: 128_000,
+      });
+      recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+      recorder.onerror = e => showMessage(`Recording stopped: ${e.error?.message || 'unknown error'}`);
+      recorder.onstop = () => {
+        canvasStream.getTracks().forEach(t => t.stop());
+        finishRecording(chunks);
+      };
+      recorder.start(1000);
+    } catch (error) {
+      canvasStream.getTracks().forEach(t => t.stop());
+      showMessage(`Recording could not start: ${error.message}`);
+      return;
+    }
+
+    progress = 0;
+    paused = false;
+    recording = true;
+    startedAt = performance.now();
+    setRecordingUi(true);
+    $('record').blur(); // keeps Space from pressing Stop
+    navigator.wakeLock?.request('screen').then(lock => {
+      if (recording) wakeLock = lock; else lock.release();
+    }).catch(() => {});
+  }
+
+  function stopRecording() {
+    if (recorder && recorder.state !== 'inactive') recorder.stop();
+  }
+
+  function finishRecording(chunks) {
+    recording = false;
+    progress = 0;
+    setRecordingUi(false);
+    wakeLock?.release().catch(() => {});
+    wakeLock = null;
+    if (!chunks.length) {
+      showMessage('Nothing was recorded. Try again.');
+      return;
+    }
+    videoUrl = URL.createObjectURL(new Blob(chunks, { type: 'video/mp4' }));
+    unsaved = true;
+    const now = new Date();
+    const stamp = new Date(now - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19).replace(/:/g, '-');
+    $('playback').src = videoUrl;
+    $('download').href = videoUrl;
+    $('download').download = `teleprompter-${stamp}.mp4`;
+    $('discard').textContent = 'Discard and record again';
+    $('review').showModal();
+  }
+
+  function closeReview() {
+    // The page cannot tell whether the browser finished saving the file, so always ask.
+    const question = unsaved
+      ? 'Discard this recording? It has not been downloaded.'
+      : 'Close this recording? Check that the downloaded file was saved.';
+    if (!confirm(question)) return;
+    $('playback').removeAttribute('src');
+    $('playback').load();
+    URL.revokeObjectURL(videoUrl);
+    videoUrl = '';
+    unsaved = false;
+    $('review').close();
+  }
+
+  function togglePause() {
+    paused = !paused;
+    $('pause').textContent = paused ? 'Resume text (Space)' : 'Pause text (Space)';
+  }
+
+  $('record').addEventListener('click', () => recording ? stopRecording() : startRecording());
+  $('pause').addEventListener('click', togglePause);
+  $('retry').addEventListener('click', startCamera);
+  $('camera-select').addEventListener('change', startCamera);
+  $('mic-select').addEventListener('change', startCamera);
+  $('discard').addEventListener('click', closeReview);
+  $('review').addEventListener('cancel', e => { e.preventDefault(); closeReview(); });
+  // Browsers may force-close a dialog on a repeated Escape; never lose a take that way.
+  $('review').addEventListener('close', () => { if (videoUrl) $('review').showModal(); });
+  $('download').addEventListener('click', () => {
+    unsaved = false;
+    $('discard').textContent = 'Record another';
+  });
+
+  script.addEventListener('input', () => {
+    store.set('script', script.value);
+    renderScript();
+    if ($('message').textContent === EMPTY_SCRIPT) showMessage('');
+  });
+  for (const id of ['speed', 'size']) {
+    $(id).addEventListener('input', () => { store.set(id, $(id).value); renderSettings(); });
+  }
+  $('prompter').addEventListener('wheel', e => {
+    e.preventDefault();
+    progress = clamp(progress + e.deltaY / view.offsetHeight, 0, 1);
+  }, { passive: false });
+  document.addEventListener('keydown', e => {
+    if (e.code !== 'Space' || !recording || e.repeat || e.target.closest?.('button, select')) return;
+    e.preventDefault();
+    togglePause();
+  });
+  window.addEventListener('beforeunload', e => { if (recording || videoUrl) e.preventDefault(); });
+
+  script.value = store.get('script') || '';
+  for (const id of ['speed', 'size']) {
+    const saved = store.get(id);
+    if (saved) $(id).value = saved;
+  }
+  renderScript();
+  requestAnimationFrame(now => { lastFrame = now; tick(now); });
+
+  if (mimeType) startCamera();
+  else showMessage('This browser cannot record MP4. Open this page in an up-to-date Chrome or Edge.');
+})();
+</script>
+</body>
+</html>
