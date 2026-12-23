@@ -105,6 +105,8 @@
     background: #000;
   }
   #camera { transform: scaleX(-1); }
+  .vertical-video #camera { width: auto; height: 280px; margin: 0 auto; aspect-ratio: 9 / 16; }
+  .vertical-video.recording #camera { height: min(200px, 18dvh); }
   .devices { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
   select {
     width: 100%;
@@ -235,7 +237,7 @@
         <input id="size" type="range" min="24" max="96" step="2" value="48">
       </div>
       <p id="message" role="status"></p>
-      <p id="rotate-hint">Turn your phone sideways to record the full 1280x720 frame.</p>
+      <p id="rotate-hint">Held upright, the video is vertical (720x1280). Turn your phone sideways for 1280x720.</p>
       <button id="retry" type="button" hidden>Try camera again</button>
     </div>
   </main>
@@ -254,8 +256,8 @@
 (() => {
   'use strict';
 
-  const WIDTH = 1280;
-  const HEIGHT = 720;
+  const LONG_SIDE = 1280;
+  const SHORT_SIDE = 720;
   const FPS = 30;
   const IS_TOUCH = matchMedia('(pointer: coarse)').matches;
   const KEY_HINT = IS_TOUCH ? '' : ' (Space)';
@@ -274,10 +276,11 @@
   const script = $('script');
   const view = $('script-view');
 
-  // Every camera frame is redrawn here, so the file is always 1280x720.
+  // Every camera frame is redrawn here, so the file is always 720p:
+  // 1280x720, or 720x1280 when a phone held upright delivers vertical frames.
   const canvas = document.createElement('canvas');
-  canvas.width = WIDTH;
-  canvas.height = HEIGHT;
+  canvas.width = LONG_SIDE;
+  canvas.height = SHORT_SIDE;
   const ctx = canvas.getContext('2d', { alpha: false });
 
   let stream = null;
@@ -324,12 +327,21 @@
     renderSettings();
   }
 
+  // The shape is fixed for the whole take: an MP4 cannot change size halfway.
+  function matchCameraShape() {
+    if (recording || !camera.videoWidth) return;
+    const vertical = camera.videoHeight > camera.videoWidth;
+    canvas.width = vertical ? SHORT_SIDE : LONG_SIDE;
+    canvas.height = vertical ? LONG_SIDE : SHORT_SIDE;
+    document.body.classList.toggle('vertical-video', vertical);
+  }
+
   function drawCameraFrame() {
     const w = camera.videoWidth;
     const h = camera.videoHeight;
     if (!w || !h || camera.readyState < 2) return;
-    const scale = Math.max(WIDTH / w, HEIGHT / h);
-    ctx.drawImage(camera, (WIDTH - w * scale) / 2, (HEIGHT - h * scale) / 2, w * scale, h * scale);
+    const scale = Math.max(canvas.width / w, canvas.height / h);
+    ctx.drawImage(camera, (canvas.width - w * scale) / 2, (canvas.height - h * scale) / 2, w * scale, h * scale);
   }
 
   function tick(now) {
@@ -382,7 +394,9 @@
       if (!navigator.mediaDevices) throw new Error('open this page in Chrome or Edge.');
       stream = await navigator.mediaDevices.getUserMedia({
         video: {
-          width: { ideal: WIDTH }, height: { ideal: HEIGHT }, frameRate: { ideal: FPS },
+          // Phones rotate these to match how they are held. 'none' avoids a cropped camera image.
+          width: { ideal: LONG_SIDE }, height: { ideal: SHORT_SIDE }, frameRate: { ideal: FPS },
+          resizeMode: { ideal: 'none' },
           ...(cameraId ? { deviceId: { exact: cameraId } } : { facingMode: 'user' }),
         },
         audio: {
@@ -429,6 +443,7 @@
       return;
     }
     showMessage('');
+    matchCameraShape();
     drawCameraFrame();
 
     const chunks = [];
@@ -470,6 +485,7 @@
     recording = false;
     progress = 0;
     setRecordingUi(false);
+    matchCameraShape();
     wakeLock?.release().catch(() => {});
     wakeLock = null;
     if (!chunks.length) {
@@ -506,6 +522,8 @@
     $('pause').textContent = (paused ? 'Resume text' : 'Pause text') + KEY_HINT;
   }
 
+  camera.addEventListener('resize', matchCameraShape);
+  camera.addEventListener('loadedmetadata', matchCameraShape);
   $('record').addEventListener('click', () => recording ? stopRecording() : startRecording());
   $('pause').addEventListener('click', togglePause);
   $('retry').addEventListener('click', startCamera);
