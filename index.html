@@ -245,7 +245,7 @@
   <dialog id="review" aria-labelledby="review-title">
     <h1 id="review-title">Your recording</h1>
     <video id="playback" controls playsinline></video>
-    <p class="note">Download the video before leaving this page. It is not stored anywhere else.</p>
+    <p id="review-note" class="note"></p>
     <div class="actions">
       <button id="discard" type="button">Discard and record again</button>
       <a id="download" class="button">Download MP4</a>
@@ -261,6 +261,8 @@
   const FPS = 30;
   const IS_TOUCH = matchMedia('(pointer: coarse)').matches;
   const KEY_HINT = IS_TOUCH ? '' : ' (Space)';
+  const REVIEW_NOTE = 'Download the video before leaving this page. It is not stored anywhere else.';
+  const PREPARING = 'Preparing your video...';
   const EMPTY_SCRIPT = 'Paste your script first.';
   const MP4_TYPES = [
     'video/mp4;codecs=avc1.42E01F,mp4a.40.2',
@@ -292,6 +294,7 @@
   let lastFrame = 0;
   let videoUrl = '';
   let unsaved = false;
+  let reviewing = false;
   let wakeLock = null;
 
   const store = {
@@ -355,6 +358,9 @@
       $('timer').textContent = formatTime((performance.now() - startedAt) / 1000);
     }
     view.style.transform = `translate(-50%, ${-progress * view.offsetHeight}px)`;
+    // Browsers may force-close a dialog (repeated Escape, Android Back). Checked on every
+    // frame so an undiscarded take can never end up hidden.
+    if (reviewing && !$('review').open) $('review').showModal();
     requestAnimationFrame(tick);
   }
 
@@ -437,6 +443,7 @@
   }
 
   function startRecording() {
+    if (videoUrl) return; // the previous take is still being prepared or reviewed
     if (!script.value.trim()) {
       showMessage(EMPTY_SCRIPT);
       script.focus();
@@ -481,7 +488,240 @@
     if (recorder && recorder.state !== 'inactive') recorder.stop();
   }
 
-  function finishRecording(chunks) {
+  // --- MP4 finalizing -------------------------------------------------------
+  // Browsers record MP4 as a chain of ~3 second fragments with no total duration.
+  // Many gallery, chat and editing apps read only the first one. This rebuilds the
+  // index as a regular MP4. Audio and video data are reused as they are.
+
+  function readBoxes(view, start, end) {
+    const boxes = [];
+    for (let pos = start; pos + 8 <= end;) {
+      let size = view.getUint32(pos);
+      let header = 8;
+      if (size === 1) { size = Number(view.getBigUint64(pos + 8)); header = 16; }
+      if (size === 0) size = end - pos;
+      if (size < header || pos + size > end) throw new Error('Damaged MP4 box');
+      const type = String.fromCharCode(...new Uint8Array(view.buffer, view.byteOffset + pos + 4, 4));
+      boxes.push({ type, start: pos, body: pos + header, end: pos + size });
+      pos += size;
+    }
+    return boxes;
+  }
+
+  function makeBox(type, ...parts) {
+    const size = 8 + parts.reduce((sum, p) => sum + p.length, 0);
+    const out = new Uint8Array(size);
+    new DataView(out.buffer).setUint32(0, size);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    let pos = 8;
+    for (const part of parts) { out.set(part, pos); pos += part.length; }
+    return out;
+  }
+
+  function u32(values) {
+    const out = new Uint8Array(values.length * 4);
+    const view = new DataView(out.buffer);
+    values.forEach((v, i) => view.setUint32(i * 4, v));
+    return out;
+  }
+
+  // Collapses [a, a, b] into [[2, a], [1, b]].
+  function runs(values) {
+    const out = [];
+    for (const v of values) {
+      const last = out[out.length - 1];
+      if (last && last[1] === v) last[0]++; else out.push([1, v]);
+    }
+    return out;
+  }
+
+  async function finalizeMp4(blob) {
+    const read = async (start, end) => new DataView(await blob.slice(start, end).arrayBuffer());
+
+    // Load only the index boxes; the media itself stays in the blob.
+    let moov = null;
+    const moofs = [];
+    for (let pos = 0; pos + 8 <= blob.size;) {
+      const head = await read(pos, Math.min(pos + 16, blob.size));
+      let size = head.getUint32(0);
+      if (size === 1) size = Number(head.getBigUint64(8));
+      if (size === 0) size = blob.size - pos;
+      if (size < 8) throw new Error('Damaged MP4 box');
+      const type = String.fromCharCode(...new Uint8Array(head.buffer, 4, 4));
+      if (type === 'moov') moov = await read(pos, pos + size);
+      if (type === 'moof') moofs.push({ offset: pos, view: await read(pos, pos + size) });
+      pos += size;
+    }
+    if (!moov) throw new Error('MP4 index is missing');
+    if (!moofs.length) return blob; // already a regular MP4
+
+    const bytes = box => new Uint8Array(moov.buffer, box.start, box.end - box.start).slice();
+    const child = (box, type) => readBoxes(moov, box.body, box.end).find(b => b.type === type);
+    const root = readBoxes(moov, 0, moov.byteLength)[0];
+    const mvhd = child(root, 'mvhd');
+    const movieScale = moov.getUint32(mvhd.body + (moov.getUint8(mvhd.body) === 1 ? 20 : 12));
+
+    const defaults = new Map();
+    const mvex = child(root, 'mvex');
+    if (mvex) {
+      for (const box of readBoxes(moov, mvex.body, mvex.end).filter(b => b.type === 'trex')) {
+        defaults.set(moov.getUint32(box.body + 4), {
+          description: moov.getUint32(box.body + 8), duration: moov.getUint32(box.body + 12),
+          size: moov.getUint32(box.body + 16), flags: moov.getUint32(box.body + 20),
+        });
+      }
+    }
+
+    const tracks = readBoxes(moov, root.body, root.end).filter(b => b.type === 'trak').map(trak => {
+      const tkhd = child(trak, 'tkhd');
+      const mdia = child(trak, 'mdia');
+      const mdhd = child(mdia, 'mdhd');
+      const hdlr = child(mdia, 'hdlr');
+      const minf = child(mdia, 'minf');
+      const edts = child(trak, 'edts');
+      const elst = edts && child(edts, 'elst');
+      let mediaTime = 0;
+      let emptyTime = 0; // initial silence or blank, in movie time units
+      if (elst) {
+        const long = moov.getUint8(elst.body) === 1;
+        for (let i = 0; i < moov.getUint32(elst.body + 4); i++) {
+          const entry = elst.body + 8 + i * (long ? 20 : 12);
+          const length = long ? Number(moov.getBigUint64(entry)) : moov.getUint32(entry);
+          const start = long ? Number(moov.getBigInt64(entry + 8)) : moov.getInt32(entry + 4);
+          if (start < 0) emptyTime += length; else mediaTime = start;
+        }
+      }
+      return {
+        id: moov.getUint32(tkhd.body + (moov.getUint8(tkhd.body) === 1 ? 20 : 12)),
+        scale: moov.getUint32(mdhd.body + (moov.getUint8(mdhd.body) === 1 ? 20 : 12)),
+        isVideo: moov.getUint32(hdlr.body + 8) === 0x76696465, // 'vide'
+        tkhd, mdhd, hdlr, minf, mediaTime, emptyTime,
+        stsd: child(child(minf, 'stbl'), 'stsd'),
+        times: [], sizes: [], shifts: [], sync: [], chunks: [], end: 0,
+      };
+    });
+
+    // Collect every sample from every fragment, in file order.
+    const media = [];
+    let mediaSize = 0;
+    for (const { offset, view } of moofs) {
+      const moof = readBoxes(view, 0, view.byteLength)[0];
+      for (const traf of readBoxes(view, moof.body, moof.end).filter(b => b.type === 'traf')) {
+        const parts = readBoxes(view, traf.body, traf.end);
+        const tfhd = parts.find(b => b.type === 'tfhd');
+        const tfdt = parts.find(b => b.type === 'tfdt');
+        const flags = view.getUint32(tfhd.body) & 0xffffff;
+        const track = tracks.find(t => t.id === view.getUint32(tfhd.body + 4));
+        if (!track) throw new Error('Unknown MP4 track');
+        const base = { description: 1, duration: 0, size: 0, flags: 0, ...defaults.get(track.id) };
+        let pos = tfhd.body + 8;
+        let dataStart = offset;
+        if (flags & 0x1) { dataStart = Number(view.getBigUint64(pos)); pos += 8; }
+        if (flags & 0x2) { base.description = view.getUint32(pos); pos += 4; }
+        if (flags & 0x8) { base.duration = view.getUint32(pos); pos += 4; }
+        if (flags & 0x10) { base.size = view.getUint32(pos); pos += 4; }
+        if (flags & 0x20) { base.flags = view.getUint32(pos); pos += 4; }
+        let time = track.end;
+        if (tfdt) time = view.getUint8(tfdt.body) === 1 ? Number(view.getBigUint64(tfdt.body + 4)) : view.getUint32(tfdt.body + 4);
+
+        let dataPos = dataStart;
+        for (const trun of parts.filter(b => b.type === 'trun')) {
+          const runFlags = view.getUint32(trun.body) & 0xffffff;
+          const count = view.getUint32(trun.body + 4);
+          let p = trun.body + 8;
+          if (runFlags & 0x1) { dataPos = dataStart + view.getInt32(p); p += 4; }
+          let firstFlags = null;
+          if (runFlags & 0x4) { firstFlags = view.getUint32(p); p += 4; }
+          const chunkStart = dataPos;
+          for (let i = 0; i < count; i++) {
+            let { duration, size, flags: sampleFlags } = base;
+            let shift = 0;
+            if (runFlags & 0x100) { duration = view.getUint32(p); p += 4; }
+            if (runFlags & 0x200) { size = view.getUint32(p); p += 4; }
+            if (runFlags & 0x400) { sampleFlags = view.getUint32(p); p += 4; }
+            else if (i === 0 && firstFlags !== null) sampleFlags = firstFlags;
+            if (runFlags & 0x800) { shift = view.getInt32(p); p += 4; }
+            track.times.push(time);
+            track.sizes.push(size);
+            track.shifts.push(shift);
+            track.sync.push(!(sampleFlags & 0x10000));
+            time += duration;
+            dataPos += size;
+          }
+          track.end = time;
+          if (!count) continue;
+          if (dataPos > blob.size) throw new Error('MP4 media is incomplete');
+          track.chunks.push({ offset: mediaSize, count, description: base.description });
+          media.push(blob.slice(chunkStart, dataPos));
+          mediaSize += dataPos - chunkStart;
+        }
+      }
+    }
+
+    const used = tracks.filter(t => t.times.length);
+    if (!used.length) throw new Error('MP4 has no media');
+    const origin = Math.min(...used.map(t => t.times[0] / t.scale));
+    for (const t of used) {
+      t.delay = Math.round((t.times[0] / t.scale - origin) * movieScale) + t.emptyTime;
+      t.duration = t.end - t.times[0];
+      t.movieDuration = Math.round(Math.max(0, t.duration - t.mediaTime) / t.scale * movieScale);
+    }
+    const movieDuration = Math.max(...used.map(t => t.delay + t.movieDuration));
+
+    const withDuration = (box, duration, shortPos, longPos) => {
+      const copy = bytes(box);
+      const view = new DataView(copy.buffer);
+      const body = box.body - box.start;
+      if (view.getUint8(body) === 1) view.setBigUint64(body + longPos, BigInt(duration));
+      else view.setUint32(body + shortPos, duration);
+      return copy;
+    };
+    const wide = blob.size > 0xf0000000;
+
+    const buildTrack = (t, mediaStart) => {
+      const deltas = t.times.map((time, i) => Math.max(0, (i + 1 < t.times.length ? t.times[i + 1] : t.end) - time));
+      const stts = runs(deltas);
+      const tables = [bytes(t.stsd), makeBox('stts', u32([0, stts.length, ...stts.flat()]))];
+      if (t.shifts.some(Boolean)) {
+        const ctts = runs(t.shifts);
+        tables.push(makeBox('ctts', u32([0x01000000, ctts.length, ...ctts.flat()])));
+      }
+      if (t.isVideo && t.sync.includes(false)) {
+        const keys = t.sync.flatMap((isKey, i) => isKey ? [i + 1] : []);
+        tables.push(makeBox('stss', u32([0, keys.length]), u32(keys)));
+      }
+      const stsc = t.chunks.flatMap((c, i) => [i + 1, c.count, c.description]);
+      tables.push(makeBox('stsc', u32([0, t.chunks.length, ...stsc])));
+      tables.push(makeBox('stsz', u32([0, 0, t.sizes.length]), u32(t.sizes)));
+      const offsets = t.chunks.map(c => mediaStart + c.offset);
+      tables.push(wide
+        ? makeBox('co64', u32([0, offsets.length, ...offsets.flatMap(o => [Math.floor(o / 2 ** 32), o % 2 ** 32])]))
+        : makeBox('stco', u32([0, offsets.length, ...offsets])));
+
+      const edits = [];
+      if (t.delay) edits.push([t.delay, 0xffffffff, 0x10000]);
+      if (t.delay || t.mediaTime) edits.push([t.movieDuration, t.mediaTime, 0x10000]);
+      const minf = readBoxes(moov, t.minf.body, t.minf.end).filter(b => b.type !== 'stbl').map(bytes);
+      return makeBox('trak',
+        withDuration(t.tkhd, t.delay + t.movieDuration, 20, 28),
+        ...(edits.length ? [makeBox('edts', makeBox('elst', u32([0, edits.length, ...edits.flat()])))] : []),
+        makeBox('mdia', withDuration(t.mdhd, t.duration, 16, 24), bytes(t.hdlr),
+          makeBox('minf', ...minf, makeBox('stbl', ...tables))));
+    };
+    const buildMoov = mediaStart => makeBox('moov',
+      withDuration(mvhd, movieDuration, 16, 24), ...used.map(t => buildTrack(t, mediaStart)));
+
+    const text = s => Uint8Array.from(s, c => c.charCodeAt(0));
+    const ftyp = makeBox('ftyp', text('isom'), u32([512]), text('isomiso2avc1mp41'));
+    const mdatHead = wide
+      ? new Uint8Array([...u32([1]), ...text('mdat'), ...u32([Math.floor((mediaSize + 16) / 2 ** 32), (mediaSize + 16) % 2 ** 32])])
+      : new Uint8Array([...u32([mediaSize + 8]), ...text('mdat')]);
+    // Offsets have a fixed width, so the index size is known before they are.
+    const mediaStart = ftyp.length + buildMoov(0).length + mdatHead.length;
+    return new Blob([ftyp, buildMoov(mediaStart), mdatHead, ...media], { type: 'video/mp4' });
+  }
+
+  async function finishRecording(chunks) {
     recording = false;
     progress = 0;
     setRecordingUi(false);
@@ -492,14 +732,29 @@
       showMessage('Nothing was recorded. Try again.');
       return;
     }
-    videoUrl = URL.createObjectURL(new Blob(chunks, { type: 'video/mp4' }));
+    const raw = new Blob(chunks, { type: 'video/mp4' });
+    videoUrl = URL.createObjectURL(raw); // also guards the take while it is being prepared
     unsaved = true;
+    $('record').disabled = true;
+    if (!$('message').textContent) showMessage(PREPARING);
+    $('review-note').textContent = REVIEW_NOTE;
+    try {
+      const finished = await finalizeMp4(raw);
+      URL.revokeObjectURL(videoUrl);
+      videoUrl = URL.createObjectURL(finished);
+    } catch (error) {
+      console.error('Could not finalize the MP4', error);
+      $('review-note').textContent = `${REVIEW_NOTE} It could not be fully prepared, so some apps may show only the first seconds.`;
+    }
+    if ($('message').textContent === PREPARING) showMessage('');
+    $('record').disabled = !stream || stream.getTracks().some(t => t.readyState !== 'live');
     const now = new Date();
     const stamp = new Date(now - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19).replace(/:/g, '-');
     $('playback').src = videoUrl;
     $('download').href = videoUrl;
     $('download').download = `teleprompter-${stamp}.mp4`;
     $('discard').textContent = 'Discard and record again';
+    reviewing = true;
     $('review').showModal();
   }
 
@@ -514,6 +769,7 @@
     URL.revokeObjectURL(videoUrl);
     videoUrl = '';
     unsaved = false;
+    reviewing = false;
     $('review').close();
   }
 
@@ -531,8 +787,6 @@
   $('mic-select').addEventListener('change', startCamera);
   $('discard').addEventListener('click', closeReview);
   $('review').addEventListener('cancel', e => { e.preventDefault(); closeReview(); });
-  // Browsers may force-close a dialog on a repeated Escape; never lose a take that way.
-  $('review').addEventListener('close', () => { if (videoUrl) $('review').showModal(); });
   $('download').addEventListener('click', () => {
     unsaved = false;
     $('discard').textContent = 'Record another';
