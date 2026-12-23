@@ -32,6 +32,7 @@
   #prompter {
     position: relative;
     overflow: hidden;
+    touch-action: none;
     background: #000;
     border-bottom: 1px solid var(--line);
   }
@@ -152,12 +153,52 @@
   dialog::backdrop { background: rgb(0 0 0 / .75); }
   dialog h1 { margin: 0 0 12px; font-size: 20px; }
   dialog video { display: block; width: 100%; max-height: 65vh; background: #000; border-radius: 6px; }
+  .note { margin: 10px 0 0; color: var(--muted); font-size: 14px; }
   .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 14px; }
 
+  #rotate-hint { display: none; margin: 0; color: var(--muted); font-size: 14px; }
+
+  /* Tablets and phones held upright: prompter on top, Record right below it. */
   @media (max-width: 900px) {
-    body { height: auto; min-height: 100dvh; grid-template-rows: 45dvh auto; }
-    #dock, .recording #dock { grid-template-columns: minmax(0, 1fr); }
-    .recording #camera-pane { justify-self: center; width: 200px; }
+    body { grid-template-rows: 42dvh minmax(0, 1fr); }
+    #dock, .recording #dock {
+      grid-template-columns: minmax(0, 1fr);
+      align-content: start;
+      gap: 16px;
+      overflow-y: auto;
+    }
+    #controls { order: -1; }
+    #script-view { width: calc(100% - 72px); left: calc(50% + 10px); }
+    #marker { left: 8px; }
+    .recording { grid-template-rows: minmax(0, 1fr) auto; }
+    .recording #camera-pane { justify-self: center; width: 160px; }
+    .recording .devices { display: none; }
+  }
+  @media (max-width: 600px) and (orientation: portrait) {
+    #rotate-hint { display: block; }
+    .recording #rotate-hint { display: none; }
+  }
+
+  /* Phones held sideways: prompter on the left, everything else in a side column. */
+  @media (max-height: 500px) and (orientation: landscape) {
+    body, .recording { grid-template: minmax(0, 1fr) / minmax(0, 1fr) 240px; }
+    #prompter { border-bottom: 0; border-right: 1px solid var(--line); }
+    #dock, .recording #dock {
+      grid-template-columns: minmax(0, 1fr);
+      align-content: start;
+      gap: 12px;
+      padding: 12px;
+      overflow-y: auto;
+    }
+    #controls { order: -1; }
+    #script-view { width: calc(100% - 72px); left: calc(50% + 10px); }
+    #marker { left: 8px; }
+    .recording #camera-pane { justify-self: center; width: 150px; }
+    .recording .devices { display: none; }
+    dialog { padding: 12px; }
+    dialog h1 { margin-bottom: 8px; font-size: 16px; }
+    dialog video { max-height: calc(100dvh - 200px); }
+    .actions { margin-top: 10px; }
   }
 </style>
 </head>
@@ -194,6 +235,7 @@
         <input id="size" type="range" min="24" max="96" step="2" value="48">
       </div>
       <p id="message" role="status"></p>
+      <p id="rotate-hint">Turn your phone sideways to record the full 1280x720 frame.</p>
       <button id="retry" type="button" hidden>Try camera again</button>
     </div>
   </main>
@@ -201,6 +243,7 @@
   <dialog id="review" aria-labelledby="review-title">
     <h1 id="review-title">Your recording</h1>
     <video id="playback" controls playsinline></video>
+    <p class="note">Download the video before leaving this page. It is not stored anywhere else.</p>
     <div class="actions">
       <button id="discard" type="button">Discard and record again</button>
       <a id="download" class="button">Download MP4</a>
@@ -214,6 +257,8 @@
   const WIDTH = 1280;
   const HEIGHT = 720;
   const FPS = 30;
+  const IS_TOUCH = matchMedia('(pointer: coarse)').matches;
+  const KEY_HINT = IS_TOUCH ? '' : ' (Space)';
   const EMPTY_SCRIPT = 'Paste your script first.';
   const MP4_TYPES = [
     'video/mp4;codecs=avc1.42E01F,mp4a.40.2',
@@ -288,7 +333,8 @@
   }
 
   function tick(now) {
-    const elapsed = (now - lastFrame) / 1000;
+    // Capped so the script does not leap ahead after the page was in the background.
+    const elapsed = Math.min((now - lastFrame) / 1000, 0.25);
     lastFrame = now;
     if (recording) {
       drawCameraFrame();
@@ -337,7 +383,7 @@
       stream = await navigator.mediaDevices.getUserMedia({
         video: {
           width: { ideal: WIDTH }, height: { ideal: HEIGHT }, frameRate: { ideal: FPS },
-          ...(cameraId && { deviceId: { exact: cameraId } }),
+          ...(cameraId ? { deviceId: { exact: cameraId } } : { facingMode: 'user' }),
         },
         audio: {
           echoCancellation: true, noiseSuppression: true,
@@ -371,7 +417,7 @@
     document.body.classList.toggle('recording', on);
     $('rec-status').hidden = !on;
     $('pause').hidden = !on;
-    $('pause').textContent = 'Pause text (Space)';
+    $('pause').textContent = `Pause text${KEY_HINT}`;
     $('record').textContent = on ? 'Stop recording' : 'Record';
     $('camera-select').disabled = $('mic-select').disabled = on;
   }
@@ -457,7 +503,7 @@
 
   function togglePause() {
     paused = !paused;
-    $('pause').textContent = paused ? 'Resume text (Space)' : 'Pause text (Space)';
+    $('pause').textContent = (paused ? 'Resume text' : 'Pause text') + KEY_HINT;
   }
 
   $('record').addEventListener('click', () => recording ? stopRecording() : startRecording());
@@ -486,6 +532,17 @@
     e.preventDefault();
     progress = clamp(progress + e.deltaY / view.offsetHeight, 0, 1);
   }, { passive: false });
+  let dragY = 0;
+  $('prompter').addEventListener('pointerdown', e => { dragY = e.clientY; });
+  $('prompter').addEventListener('pointermove', e => {
+    if (e.pointerType !== 'touch') return;
+    progress = clamp(progress + (dragY - e.clientY) / view.offsetHeight, 0, 1);
+    dragY = e.clientY;
+  });
+  // Phones suspend the camera in the background: end the take cleanly and keep what was recorded.
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && IS_TOUCH) stopRecording();
+  });
   document.addEventListener('keydown', e => {
     if (e.code !== 'Space' || !recording || e.repeat || e.target.closest?.('button, select')) return;
     e.preventDefault();
@@ -494,6 +551,7 @@
   window.addEventListener('beforeunload', e => { if (recording || videoUrl) e.preventDefault(); });
 
   script.value = store.get('script') || '';
+  if (Math.min(innerWidth, innerHeight) < 600) $('size').value = 32;
   for (const id of ['speed', 'size']) {
     const saved = store.get(id);
     if (saved) $(id).value = saved;
